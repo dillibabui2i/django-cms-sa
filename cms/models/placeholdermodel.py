@@ -7,6 +7,7 @@ from django.contrib.contenttypes.fields import GenericForeignKey
 from django.contrib.contenttypes.models import ContentType
 from django.db import connection, models, transaction
 from django.template.defaultfilters import title
+from django.utils import timezone
 from django.utils.encoding import force_str
 from django.utils.functional import lazy
 from django.utils.translation import gettext_lazy as _
@@ -376,6 +377,16 @@ class Placeholder(models.Model):
         if not site_id and self.page:
             site_id = self.page.site_id
         clear_placeholder_cache(self, language, get_site_id(site_id))
+
+        from cms.models.contentmodels import PageContent
+
+        if isinstance(self.source, PageContent) and self.source.language == language:
+            # Every plugin admin action (add/edit/move/delete/copy/paste) calls
+            # clear_cache(), but none of them otherwise touch the owning page
+            # content. Without this, PageContent.changed_date would only ever
+            # reflect page-settings edits, and a page whose plugins were just
+            # edited would still be (wrongly) reported as stale.
+            self.source.update(changed_date=timezone.now())
 
     def get_plugin_tree_order(self, language, parent_id=None):
         """

@@ -15,7 +15,7 @@ from django.core.exceptions import (
     ValidationError,
 )
 from django.db import transaction
-from django.db.models import Prefetch, Q
+from django.db.models import OuterRef, Prefetch, Q, Subquery
 from django.db.models.query import QuerySet
 from django.forms import ModelForm
 from django.forms.fields import IntegerField
@@ -1177,7 +1177,7 @@ class PageContentAdmin(PageDeleteMessageMixin, admin.ModelAdmin):
 
         try:
             changelist_form.full_clean()
-            page_contents = changelist_form.run_filters(page_contents)
+            page_contents = changelist_form.run_filters(page_contents, language=language)
         except (ValueError, ValidationError):
             # Wacky lookup parameters were given, so redirect to the main
             # changelist page, without parameters, and pass an 'invalid=1'
@@ -1194,7 +1194,19 @@ class PageContentAdmin(PageDeleteMessageMixin, admin.ModelAdmin):
                 )
             return HttpResponseRedirect(request.path + "?" + ERROR_FLAG + "=1")
 
-        pages = Page.objects.on_site(site).filter(pagecontent_set__in=page_contents).distinct().order_by("path")
+        pages = Page.objects.on_site(site).filter(pagecontent_set__in=page_contents).distinct()
+
+        is_stale_filtered = bool(changelist_form.cleaned_data.get("not_updated_for"))
+        if is_stale_filtered:
+            # The whole point of the filter is to surface the most neglected
+            # content first, so order by the matched content's own last-updated
+            # date instead of the usual tree (path) order.
+            pages = pages.annotate(
+                _stale_changed_date=Subquery(page_contents.filter(page=OuterRef("pk")).values("changed_date")[:1])
+            ).order_by("_stale_changed_date")
+        else:
+            pages = pages.order_by("path")
+
         pages = pages.prefetch_related(
             Prefetch(
                 "pagecontent_set",
@@ -1231,6 +1243,7 @@ class PageContentAdmin(PageDeleteMessageMixin, admin.ModelAdmin):
                     "is_filtered": changelist_form.is_filtered(),
                     "items": pages,
                     "has_items": has_items,
+                    "show_changed_date": is_stale_filtered,
                 },
             }
         )
@@ -1432,7 +1445,7 @@ class PageContentAdmin(PageDeleteMessageMixin, admin.ModelAdmin):
         )
         return HttpResponse("".join(rows))
 
-    def get_tree_rows(self, request, pages, language, depth=1, follow_descendants=True):
+    def get_tree_rows(self, request, pages, language, depth=1, follow_descendants=True, show_changed_date=False):
         """
         Used for rendering the page tree, inserts into context everything what
         we need for single item
@@ -1486,6 +1499,7 @@ class PageContentAdmin(PageDeleteMessageMixin, admin.ModelAdmin):
                 ),
                 "has_move_page_permission": has_move_page_permission,
                 "can_change": page_content.is_editable(request),
+                "show_changed_date": show_changed_date,
             }
             context["is_concrete"] = context["page_content"].language == language
             return template.render(context)

@@ -243,6 +243,9 @@
     {% language preview_language %}
         {% get_page_display_name page %}
     {% endlanguage %}
+    {% if show_changed_date and page_content %}
+        <span class="cms-tree-item-changed-date">{% blocktrans with date=page_content.changed_date|date:"Y-m-d H:i" %}Last updated: {{ date }}{% endblocktrans %}</span>
+    {% endif %}
 
     {# INFO render children #}
     {% if descendants %}

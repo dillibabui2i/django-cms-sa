@@ -3,6 +3,7 @@
 
 Features:
 ---------
+* Add a "Not updated for" filter to the page tree, to list pages whose content in the displayed language has not changed in 3, 6, 12 or 24 months -- Anticlock
 * Support Django 6.1 CSP nonces (#8792) (2d392d932) -- Fabian Braun
 * Offer replacement for djangotree-beard dependency (#8744) (1ea064a5b) -- Fabian Braun
 * Enforce per-site page URL uniqueness and reachability (#8730) (6fc90113d) -- Fabian Braun
