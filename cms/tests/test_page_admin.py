@@ -2059,6 +2059,236 @@ class PageTest(PageTestBase):
             self.assertEqual(response.status_code, 200)
 
 
+class StaleContentFilterTest(PageTestBase):
+    """Tests for the page tree 'Not updated for' staleness filter and report."""
+
+    def _backdate(self, page, language, days):
+        content = page.get_content_obj(language, fallback=False)
+        PageContent.objects.filter(pk=content.pk).update(changed_date=tz_now() - datetime.timedelta(days=days))
+
+    def test_filter_panel_offers_expected_options(self):
+        superuser = self.get_superuser()
+        create_page("Home", "nav_playground.html", "en")
+
+        with self.login_user_context(superuser):
+            response = self.client.get(self.get_pages_admin_list_uri())
+            self.assertContains(response, "Not updated for")
+            for label in ("3 months", "6 months", "12 months", "24 months"):
+                self.assertContains(response, label)
+
+    def test_unfiltered_page_tree_is_unchanged(self):
+        superuser = self.get_superuser()
+        create_page("Home", "nav_playground.html", "en")
+        create_page("About", "nav_playground.html", "en")
+
+        with self.login_user_context(superuser):
+            without_param = self.client.get(self.get_pages_admin_list_uri())
+            with_blank_param = self.client.get(self.get_pages_admin_list_uri() + "&not_updated_for=")
+            self.assertEqual(without_param.status_code, 200)
+            self.assertFalse(without_param.context["tree"]["is_filtered"])
+            self.assertFalse(without_param.context["tree"]["show_changed_date"])
+            self.assertEqual(
+                list(without_param.context["tree"]["items"].values_list("pk", flat=True)),
+                list(with_blank_param.context["tree"]["items"].values_list("pk", flat=True)),
+            )
+
+    def test_12_months_lists_13_months_stale_excludes_11_months(self):
+        superuser = self.get_superuser()
+        stale = create_page("StalePage", "nav_playground.html", "en")
+        recent = create_page("RecentPage", "nav_playground.html", "en")
+        self._backdate(stale, "en", days=13 * 31)
+        self._backdate(recent, "en", days=11 * 28)
+
+        with self.login_user_context(superuser):
+            endpoint = self.get_pages_admin_list_uri() + "&not_updated_for=12"
+            response = self.client.get(endpoint)
+            self.assertEqual(response.status_code, 200)
+            content = force_str(response.content)
+            self.assertIn("StalePage", content)
+            self.assertNotIn("RecentPage", content)
+
+    def test_results_ordered_oldest_first_and_show_the_date(self):
+        superuser = self.get_superuser()
+        oldest = create_page("OldestPage", "nav_playground.html", "en")
+        middle = create_page("MiddlePage", "nav_playground.html", "en")
+        newest_stale = create_page("NewestStalePage", "nav_playground.html", "en")
+        self._backdate(oldest, "en", days=800)
+        self._backdate(middle, "en", days=500)
+        self._backdate(newest_stale, "en", days=400)
+
+        with self.login_user_context(superuser):
+            endpoint = self.get_pages_admin_list_uri() + "&not_updated_for=3"
+            response = self.client.get(endpoint)
+            content = force_str(response.content)
+            self.assertIn("Last updated", content)
+
+            oldest_pos = content.index("OldestPage")
+            middle_pos = content.index("MiddlePage")
+            newest_pos = content.index("NewestStalePage")
+            self.assertTrue(oldest_pos < middle_pos < newest_pos)
+
+    def test_filter_uses_displayed_language(self):
+        superuser = self.get_superuser()
+        page = create_page("Multilingual", "nav_playground.html", "en")
+        create_page_content("de", "Multilingual DE", page)
+        self._backdate(page, "en", days=400)
+        # The German translation keeps its just-created (recent) changed_date.
+
+        with self.login_user_context(superuser):
+            endpoint_en = self.get_pages_admin_list_uri("en") + "&not_updated_for=12"
+            endpoint_de = self.get_pages_admin_list_uri("de") + "&not_updated_for=12"
+
+            response_en = self.client.get(endpoint_en)
+            response_de = self.client.get(endpoint_de)
+
+            self.assertIn("Multilingual", force_str(response_en.content))
+            self.assertNotIn("Multilingual", force_str(response_de.content))
+
+    def test_only_lists_pages_of_the_selected_site(self):
+        superuser = self.get_superuser()
+        site_2 = Site.objects.create(id=2, name="example-2.com", domain="example-2.com")
+
+        with self.settings(
+            CMS_LANGUAGES={1: [{"code": "en", "name": "English"}], 2: [{"code": "en", "name": "English"}]}
+        ):
+            page_site_1 = create_page("SiteOnePage", "nav_playground.html", "en")
+            page_site_2 = create_page("SiteTwoPage", "nav_playground.html", "en", site=site_2)
+            self._backdate(page_site_1, "en", days=400)
+            self._backdate(page_site_2, "en", days=400)
+
+            with self.login_user_context(superuser):
+                endpoint = self.get_pages_admin_list_uri("en", site_id=site_2.pk) + "&not_updated_for=12"
+                response = self.client.get(endpoint)
+                content = force_str(response.content)
+                self.assertIn("SiteTwoPage", content)
+                self.assertNotIn("SiteOnePage", content)
+
+    def test_users_without_change_permission_are_refused_same_as_today(self):
+        # The staleness filter must not bypass the existing all-or-nothing
+        # change-permission gate that already protects the page tree listing.
+        page = self.get_permissions_test_page()
+        staff_user = self.get_staff_user_with_no_permissions()
+        self._backdate(page, "en", days=400)
+
+        with self.login_user_context(staff_user):
+            plain_response = self.client.get(self.get_pages_admin_list_uri())
+            stale_response = self.client.get(self.get_pages_admin_list_uri() + "&not_updated_for=12")
+            self.assertEqual(plain_response.status_code, 403)
+            self.assertEqual(stale_response.status_code, 403)
+
+    def test_no_match_shows_normal_empty_result(self):
+        superuser = self.get_superuser()
+        recent = create_page("RecentOnly", "nav_playground.html", "en")
+        self._backdate(recent, "en", days=10)
+
+        with self.login_user_context(superuser):
+            endpoint = self.get_pages_admin_list_uri() + "&not_updated_for=24"
+            response = self.client.get(endpoint)
+            self.assertEqual(response.status_code, 200)
+            self.assertFalse(response.context["tree"]["has_items"])
+
+    def test_invalid_filter_value_does_not_error(self):
+        superuser = self.get_superuser()
+        create_page("Home", "nav_playground.html", "en")
+
+        with self.login_user_context(superuser):
+            endpoint = self.get_pages_admin_list_uri() + "&not_updated_for=not-a-number"
+            response = self.client.get(endpoint)
+            self.assertEqual(response.status_code, 200)
+
+    def test_combines_with_search_and_reset_link_clears_it(self):
+        superuser = self.get_superuser()
+        stale_match = create_page("StaleAlpha", "nav_playground.html", "en")
+        stale_no_match = create_page("StaleBeta", "nav_playground.html", "en")
+        self._backdate(stale_match, "en", days=400)
+        self._backdate(stale_no_match, "en", days=400)
+
+        with self.login_user_context(superuser):
+            endpoint = self.get_pages_admin_list_uri() + "&not_updated_for=12&q=alpha"
+            response = self.client.get(endpoint)
+            content = force_str(response.content)
+            self.assertIn("StaleAlpha", content)
+            self.assertNotIn("StaleBeta", content)
+
+            # The reset link always points at the changelist with no query string.
+            self.assertContains(response, self.get_admin_url(PageContent, "changelist"))
+
+    def test_changing_page_settings_removes_it_from_the_stale_list(self):
+        superuser = self.get_superuser()
+        page = create_page("SettingsChanged", "nav_playground.html", "en")
+        self._backdate(page, "en", days=400)
+
+        with self.login_user_context(superuser):
+            endpoint = self.get_page_change_uri("en", page)
+            data = self._get_page_data(title="SettingsChanged", slug="settingschanged")
+            response = self.client.post(endpoint, data)
+            self.assertEqual(response.status_code, 302)
+
+            # The first GET still carries the "changed successfully" flash
+            # message (which echoes the title); consume it, then check the
+            # actual page tree content on a second, message-free request.
+            self.client.get(self.get_pages_admin_list_uri() + "&not_updated_for=12")
+            listing = self.client.get(self.get_pages_admin_list_uri() + "&not_updated_for=12")
+            self.assertNotIn("SettingsChanged", force_str(listing.content))
+
+    def _assert_no_longer_stale(self, superuser, page, language="en"):
+        response = self.client.get(self.get_pages_admin_list_uri() + "&not_updated_for=3")
+        self.assertNotIn(page.get_title(language), force_str(response.content))
+
+    def test_adding_a_plugin_removes_a_stale_page_from_the_list(self):
+        superuser = self.get_superuser()
+        page = create_page("StaleAddPlugin", "nav_playground.html", "en")
+        self._backdate(page, "en", days=400)
+        placeholder = page.get_placeholders("en").get(slot="body")
+
+        with self.login_user_context(superuser):
+            endpoint = self.get_add_plugin_uri(placeholder, "LinkPlugin", language="en")
+            data = {"name": "A Link", "external_link": "https://www.django-cms.org"}
+            response = self.client.post(endpoint, data)
+            self.assertEqual(response.status_code, 200)
+            self._assert_no_longer_stale(superuser, page)
+
+    def test_editing_a_plugin_removes_a_stale_page_from_the_list(self):
+        superuser = self.get_superuser()
+        page = create_page("StaleEditPlugin", "nav_playground.html", "en")
+        plugin = self._add_plugin_to_page(page)
+        self._backdate(page, "en", days=400)
+
+        with self.login_user_context(superuser):
+            endpoint = self.get_change_plugin_uri(plugin)
+            data = model_to_dict(plugin, fields=["name", "external_link"])
+            data["name"] = "A new name"
+            response = self.client.post(endpoint, data)
+            self.assertEqual(response.status_code, 200)
+            self._assert_no_longer_stale(superuser, page)
+
+    def test_moving_a_plugin_removes_a_stale_page_from_the_list(self):
+        superuser = self.get_superuser()
+        page = create_page("StaleMovePlugin", "nav_playground.html", "en")
+        plugin = self._add_plugin_to_page(page)
+        self._backdate(page, "en", days=400)
+        target_placeholder = page.get_placeholders("en").get(slot="right-column")
+
+        with self.login_user_context(superuser):
+            endpoint = self.get_move_plugin_uri(plugin)
+            data = self._get_move_data(plugin, position=1, placeholder=target_placeholder)
+            response = self.client.post(endpoint, data)
+            self.assertEqual(response.status_code, 200)
+            self._assert_no_longer_stale(superuser, page)
+
+    def test_deleting_a_plugin_removes_a_stale_page_from_the_list(self):
+        superuser = self.get_superuser()
+        page = create_page("StaleDeletePlugin", "nav_playground.html", "en")
+        plugin = self._add_plugin_to_page(page)
+        self._backdate(page, "en", days=400)
+
+        with self.login_user_context(superuser):
+            endpoint = self.get_delete_plugin_uri(plugin)
+            response = self.client.post(endpoint, {"post": True})
+            self.assertContains(response, '<div class="success"></div>')
+            self._assert_no_longer_stale(superuser, page)
+
+
 class PageActionsTestCase(PageTestBase):
     def setUp(self):
         self.admin = self.get_superuser()

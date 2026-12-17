@@ -1,3 +1,4 @@
+from datetime import timedelta
 from html import unescape
 
 from django.contrib.auth import get_user_model
@@ -5,11 +6,13 @@ from django.contrib.sites.models import Site
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.test import override_settings
+from django.utils import timezone
 from django.utils.translation import override as force_language
 
 from cms.admin import forms
 from cms.admin.forms import (
     AddPageForm,
+    ChangeListForm,
     DuplicatePageForm,
     GlobalPagePermissionAdminForm,
     PagePermissionInlineAdminForm,
@@ -925,3 +928,77 @@ class OverwriteUrlFormValidationTestCase(CMSTestCase):
         home.update_urls_from_content("en")
         home._clear_internal_cache()
         self.assertEqual(home.urls.get(language="en").path, "home")
+
+
+class ChangeListFormNotUpdatedForTest(CMSTestCase):
+    """Tests for the page tree 'Not updated for' staleness filter."""
+
+    def _backdate(self, page_content, days):
+        PageContent.objects.filter(pk=page_content.pk).update(changed_date=timezone.now() - timedelta(days=days))
+
+    def test_not_updated_for_field_has_expected_choices(self):
+        form = ChangeListForm()
+        choices = form.fields["not_updated_for"].choices
+        self.assertEqual(
+            choices,
+            [("", "All"), ("3", "3 months"), ("6", "6 months"), ("12", "12 months"), ("24", "24 months")],
+        )
+
+    def test_unfiltered_by_default(self):
+        form = ChangeListForm({})
+        form.full_clean()
+        self.assertFalse(form.is_filtered())
+        self.assertIsNone(form.get_not_updated_for_cutoff())
+
+    def test_run_filters_excludes_recent_and_includes_old_content(self):
+        old_page = create_page("Old", "nav_playground.html", "en")
+        recent_page = create_page("Recent", "nav_playground.html", "en")
+        self._backdate(old_page.get_content_obj("en", fallback=False), days=400)
+        self._backdate(recent_page.get_content_obj("en", fallback=False), days=300)
+
+        form = ChangeListForm({"not_updated_for": "12"})
+        form.full_clean()
+        filtered = form.run_filters(PageContent.objects.all(), language="en")
+
+        self.assertIn(old_page.get_content_obj("en", fallback=False), filtered)
+        self.assertNotIn(recent_page.get_content_obj("en", fallback=False), filtered)
+
+    def test_run_filters_scopes_to_the_given_language(self):
+        page = create_page("Multilingual", "nav_playground.html", "en")
+        create_page_content("de", "Multilingual DE", page)
+        self._backdate(page.get_content_obj("en", fallback=False), days=400)
+        # The German translation was changed recently (just created).
+
+        form = ChangeListForm({"not_updated_for": "12"})
+        form.full_clean()
+
+        filtered_en = form.run_filters(PageContent.objects.all(), language="en")
+        filtered_de = form.run_filters(PageContent.objects.all(), language="de")
+
+        self.assertIn(page.get_content_obj("en", fallback=False), filtered_en)
+        self.assertNotIn(page.get_content_obj("de", fallback=False), filtered_de)
+
+    def test_invalid_value_is_ignored_not_raised(self):
+        page = create_page("Whatever", "nav_playground.html", "en")
+
+        form = ChangeListForm({"not_updated_for": "99"})
+        form.full_clean()
+        self.assertNotIn("not_updated_for", form.cleaned_data)
+        self.assertIsNone(form.get_not_updated_for_cutoff())
+
+        # No exception, and nothing is filtered out by the (ignored) field.
+        filtered = form.run_filters(PageContent.objects.all(), language="en")
+        self.assertIn(page.get_content_obj("en", fallback=False), filtered)
+
+    def test_combines_with_other_filters(self):
+        stale_in_nav = create_page("StaleInNav", "nav_playground.html", "en", in_navigation=True)
+        stale_not_in_nav = create_page("StaleNotInNav", "nav_playground.html", "en", in_navigation=False)
+        self._backdate(stale_in_nav.get_content_obj("en", fallback=False), days=400)
+        self._backdate(stale_not_in_nav.get_content_obj("en", fallback=False), days=400)
+
+        form = ChangeListForm({"not_updated_for": "12", "in_navigation": "1"})
+        form.full_clean()
+        filtered = form.run_filters(PageContent.objects.all(), language="en")
+
+        self.assertIn(stale_in_nav.get_content_obj("en", fallback=False), filtered)
+        self.assertNotIn(stale_not_in_nav.get_content_obj("en", fallback=False), filtered)

@@ -1,4 +1,5 @@
 from copy import copy
+from datetime import timedelta
 
 from django import forms
 from django.apps import apps
@@ -1166,12 +1167,27 @@ class ChangeListForm(forms.Form):
         ("1", _("Yes")),
         ("0", _("No")),
     )
+    NOT_UPDATED_FOR_CHOICES = (
+        ("", _("All")),
+        ("3", _("3 months")),
+        ("6", _("6 months")),
+        ("12", _("12 months")),
+        ("24", _("24 months")),
+    )
+    # Fields whose value is not an exact-match lookup against the queryset
+    # and therefore needs its own handling in run_filters().
+    CUSTOM_LOOKUP_FIELDS = ("not_updated_for",)
 
     q = forms.CharField(required=False, widget=forms.HiddenInput())
     in_navigation = forms.ChoiceField(required=False, choices=BOOLEAN_CHOICES)
     template = forms.ChoiceField(required=False)
     changed_by = forms.ChoiceField(required=False)
     soft_root = forms.ChoiceField(required=False, choices=BOOLEAN_CHOICES)
+    not_updated_for = forms.ChoiceField(
+        required=False,
+        choices=NOT_UPDATED_FOR_CHOICES,
+        label=_("Not updated for"),
+    )
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -1192,10 +1208,28 @@ class ChangeListForm(forms.Form):
             if value:
                 yield (field.name, value)
 
-    def run_filters(self, queryset):
+    def get_not_updated_for_cutoff(self):
+        """The datetime before which content counts as stale, or ``None`` if unset."""
+        months = self.cleaned_data.get("not_updated_for")
+        if not months:
+            return None
+        return timezone.now() - timedelta(days=int(months) * 30)
+
+    def run_filters(self, queryset, language=None):
         for field, value in self.get_filter_items():
+            if field in self.CUSTOM_LOOKUP_FIELDS:
+                continue
             query = {f"{field}__exact": value}
             queryset = queryset.filter(**query)
+
+        cutoff = self.get_not_updated_for_cutoff()
+        if cutoff is not None:
+            queryset = queryset.filter(changed_date__lt=cutoff)
+            if language:
+                # Staleness is judged per displayed language: a page whose
+                # content is stale in one language but was recently edited in
+                # another must only be listed for the stale language.
+                queryset = queryset.filter(language=language)
         return queryset
 
 

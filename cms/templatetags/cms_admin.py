@@ -139,8 +139,10 @@ def show_admin_menu_for_pages(context, descendants, depth=1):
 
     if 'tree' in context:
         filtered = context['tree']['is_filtered']
+        show_changed_date = context['tree'].get('show_changed_date', False)
     else:
         filtered = False
+        show_changed_date = False
 
     rows = admin.get_tree_rows(
         request,
@@ -148,6 +150,7 @@ def show_admin_menu_for_pages(context, descendants, depth=1):
         language=context['preview_language'],
         depth=depth,
         follow_descendants=not bool(filtered),
+        show_changed_date=show_changed_date,
     )
     return mark_safe(''.join(rows))
 
