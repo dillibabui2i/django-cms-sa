@@ -1,7 +1,11 @@
 import time
+from datetime import timedelta
+from unittest.mock import patch
 
 from django.conf import settings
 from django.template import Context
+from django.utils.cache import get_max_age
+from django.utils.timezone import now
 from sekizai.context import SekizaiContext
 
 from cms.api import add_plugin, create_page, create_page_content
@@ -26,9 +30,12 @@ from cms.cache.placeholder import (
     get_placeholder_cache,
     set_placeholder_cache,
 )
+from cms.constants import MAX_EXPIRATION_TTL
 from cms.exceptions import PluginAlreadyRegistered
 from cms.models import Page
+from cms.plugin_base import CMSPluginBase
 from cms.plugin_pool import plugin_pool
+from cms.plugin_rendering import ContentRenderer
 from cms.test_utils.project.placeholderapp.models import Example1
 from cms.test_utils.project.pluginapp.plugins.caching.cms_plugins import (
     DateTimeCacheExpirationPlugin,
@@ -1023,6 +1030,80 @@ class PageCacheRoundTripTestCase(CMSTestCase):
             content, headers, expires_datetime, xframe_options_exempt = cached
             self.assertIn(b"Cached body", content)
             self.assertIsNotNone(expires_datetime)
+
+
+class PageCacheMaxAgeTestCase(CMSTestCase):
+    """The page's ``max-age`` must never exceed ``MAX_EXPIRATION_TTL``."""
+
+    def setUp(self):
+        from django.core.cache import cache
+
+        super().setUp()
+        cache.clear()
+
+    def tearDown(self):
+        from django.core.cache import cache
+
+        super().tearDown()
+        cache.clear()
+
+    def assertPageMaxAge(self, content_duration, expected):
+        """Check ``max-age`` of both the rendered and the cached response."""
+        # Django's own cache middleware must not serve or patch the response
+        exclude = [
+            "django.middleware.cache.UpdateCacheMiddleware",
+            "django.middleware.cache.FetchFromCacheMiddleware",
+        ]
+        overrides = {
+            "MIDDLEWARE": [mw for mw in settings.MIDDLEWARE if mw not in exclude],
+            "CMS_CACHE_DURATIONS": {
+                "menus": 2 * MAX_EXPIRATION_TTL,
+                "content": content_duration,
+                "permissions": 2 * MAX_EXPIRATION_TTL,
+            },
+        }
+        with self.settings(**overrides):
+            page = create_page("max-age page", "nav_playground.html", "en")
+            placeholder = page.get_placeholders("en").get(slot="body")
+            add_plugin(placeholder, "TextPlugin", "en", body="Body")
+            page_url = page.get_absolute_url()
+
+            response = self.client.get(page_url)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(get_max_age(response), expected)
+
+            # No queries: the response is served from the page cache
+            with self.assertNumQueries(0):
+                response = self.client.get(page_url)
+            # Allow for time passing between both requests
+            self.assertLessEqual(get_max_age(response), expected)
+            self.assertGreater(get_max_age(response), expected - 60)
+
+    def test_content_duration_above_one_year_is_capped(self):
+        self.assertPageMaxAge(2 * MAX_EXPIRATION_TTL, expected=MAX_EXPIRATION_TTL)
+
+    def test_content_duration_above_one_year_is_capped_without_placeholders(self):
+        with patch.object(ContentRenderer, "get_rendered_placeholders", return_value=[]):
+            self.assertPageMaxAge(2 * MAX_EXPIRATION_TTL, expected=MAX_EXPIRATION_TTL)
+
+    def test_plugin_expiration_above_one_year_is_capped(self):
+        two_years = 2 * MAX_EXPIRATION_TTL
+        expirations = {
+            "int": two_years,
+            "timedelta": timedelta(seconds=two_years),
+            "datetime": now() + timedelta(seconds=two_years),
+        }
+        for kind, expiration in expirations.items():
+            with (
+                self.subTest(kind=kind),
+                patch.object(CMSPluginBase, "get_cache_expiration", return_value=expiration),
+            ):
+                self.assertPageMaxAge(two_years, expected=MAX_EXPIRATION_TTL)
+
+    def test_content_duration_within_one_year_is_unchanged(self):
+        for duration in (120, MAX_EXPIRATION_TTL - 1, MAX_EXPIRATION_TTL):
+            with self.subTest(duration=duration):
+                self.assertPageMaxAge(duration, expected=duration)
 
 
 class XFrameCacheTestCase(CMSTestCase):
